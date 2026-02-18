@@ -1,5 +1,9 @@
 package files
 
+type Job struct {
+	FileID     string
+	RetryCount int
+}
 type JobQueue interface {
-	Enqueue(fileID string)
+	Enqueue(job Job)
 }

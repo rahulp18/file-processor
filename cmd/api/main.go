@@ -8,6 +8,10 @@ import (
 	"file-processor/internal/worker"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 )
 
 func main() {
@@ -17,16 +21,16 @@ func main() {
 	if err != nil {
 		log.Fatal("DB connection error :", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	defer database.Close()
 	mux := http.NewServeMux()
 	fileRepo := files.NewRepository(database)
 	fileService := files.NewService(fileRepo, cfg.UploadDir)
-	jobWorker := worker.NewWorker(fileService)
+	jobWorker := worker.NewWorker(fileService, 5)
 	fileHandler := files.NewHandler(fileService, jobWorker)
-	go jobWorker.Start(ctx)
+	jobWorker.Start(ctx)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK"))
@@ -38,9 +42,21 @@ func main() {
 		Addr:    ":" + cfg.Port,
 		Handler: mux,
 	}
+	go func() {
+		log.Println("Server is running on port " + cfg.Port)
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatal(err)
+		}
+	}()
+	<-ctx.Done()
+	log.Println("Shutdown signal received")
 
-	log.Println("Server is running on port " + cfg.Port)
-	if err := server.ListenAndServe(); err != nil {
-		log.Fatal(err)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Println("Server shutdown error", err)
+	} else {
+		log.Println("Server shutdown complete")
 	}
 }

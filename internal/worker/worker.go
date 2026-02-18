@@ -4,62 +4,111 @@ import (
 	"context"
 	"encoding/csv"
 	"file-processor/internal/files"
+	"fmt"
+	"io"
+	"strings"
+	"time"
 
 	"log"
 	"os"
 )
 
 type Worker struct {
-	jobs    chan string
-	service *files.Service
+	jobs        chan files.Job
+	service     *files.Service
+	concurrency int
 }
 
-func NewWorker(service *files.Service) *Worker {
+const MaxRetries = 3
+
+func NewWorker(service *files.Service, concurrency int) *Worker {
 	return &Worker{
-		jobs:    make(chan string, 100),
-		service: service,
+		jobs:        make(chan files.Job, 100),
+		service:     service,
+		concurrency: concurrency,
 	}
 }
-func (w *Worker) Enqueue(fileID string) {
-	w.jobs <- fileID
+func (w *Worker) Enqueue(job files.Job) {
+	w.jobs <- job
 }
 func (w *Worker) Start(ctx context.Context) {
-	log.Println("Worker started")
+	log.Println("Worker pool started with concurrency:", w.concurrency)
+
+	for i := 0; i < w.concurrency; i++ {
+		go w.run(ctx, i+1)
+	}
+
+}
+func (w *Worker) run(ctx context.Context, workerID int) {
+	log.Println("worker started: ", workerID)
 
 	for {
 		select {
 		case <-ctx.Done():
+
 			log.Println("Worker stopped")
 			return
-		case fileID := <-w.jobs:
-			w.process(fileID)
+		case job := <-w.jobs:
+			w.process(ctx, job)
 		}
+	}
+}
+
+func (w *Worker) process(ctx context.Context, job files.Job) {
+	fileID := job.FileID
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("Precessing cancelled for file:", fileID)
+			failCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = w.service.MarkFailed(failCtx, fileID, "Processing cancelled due to shutdown")
+			return
+		default:
+		}
+		log.Println("Processing file:", fileID)
+		err := w.tryProcess(ctx, job)
+		if err != nil {
+			job.RetryCount++
+			if job.RetryCount < MaxRetries {
+				log.Println("Retrying file: ", fileID, "Retry attempt: ", job.RetryCount)
+				time.Sleep(2 * time.Second)
+				continue
+			} else {
+				log.Println("Max retries reached, marking file FAILED:", fileID)
+				failCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = w.service.MarkFailed(failCtx, fileID, err.Error())
+				return
+			}
+		}
+		return
 	}
 
 }
 
-func (w *Worker) process(fileID string) {
-	log.Println("Processing file:", fileID)
+func (w *Worker) tryProcess(ctx context.Context, job files.Job) error {
+	fileID := job.FileID
 	// 1 Mark File PROCESSING
 
-	err := w.service.MarkProcessing(context.Background(), fileID)
+	err := w.service.MarkProcessing(ctx, fileID)
 	if err != nil {
-		log.Println("Failed to mark processing", err)
-		return
+
+		return err
 	}
 
 	// 2 GET FILE INFO
-	f, err := w.service.GetFileByID(context.Background(), fileID)
+	f, err := w.service.GetFileByID(ctx, fileID)
 	if err != nil {
-		log.Println("Failed to get file into")
-		return
+
+		return err
 	}
 	// 3 OPEN FILE
 	file, err := os.Open(f.FilePath)
 	if err != nil {
-		log.Println("FAILED to process file", err.Error())
-		_ = w.service.MarkFailed(context.Background(), fileID, err.Error())
-		return
+
+		return err
 	}
 	defer file.Close()
 
@@ -69,15 +118,25 @@ func (w *Worker) process(fileID string) {
 	total := 0
 	valid := 0
 	for {
+		select {
+		case <-ctx.Done():
+
+			return fmt.Errorf("Processing cancelled due to shutdown")
+		default:
+		}
 		record, err := reader.Read()
-		if err != nil {
+		if err == io.EOF {
 			break
+		}
+		if err != nil {
+
+			return err
 		}
 		total++
 		// SIMPLE VALIDATION all columns must be not empty
 		ok := true
 		for _, col := range record {
-			if col == "" {
+			if strings.TrimSpace(col) == "" {
 				ok = false
 				break
 			}
@@ -87,11 +146,11 @@ func (w *Worker) process(fileID string) {
 		}
 	}
 	// 5. mark as completed
-	err = w.service.MarkCompleted(context.Background(), fileID, total, valid)
+	err = w.service.MarkCompleted(ctx, fileID, total, valid)
 	if err != nil {
-		log.Println("Failed to mark completed", err)
-		_ = w.service.MarkFailed(context.Background(), fileID, err.Error())
-		return
+
+		return err
 	}
 	log.Println("Completed file:", fileID)
+	return nil
 }

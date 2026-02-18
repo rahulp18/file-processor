@@ -47,7 +47,10 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Upload failed"+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	h.queue.Enqueue(uploaded.ID)
+	h.queue.Enqueue(Job{
+		FileID:     uploaded.ID,
+		RetryCount: 0,
+	})
 	resp := map[string]any{
 		"id":            uploaded.ID,
 		"original_name": uploaded.OriginalName,
